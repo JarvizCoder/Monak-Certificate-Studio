@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use anyhow::{Context, Result};
-use eframe::egui::{Context as EguiContext, FontData, FontDefinitions, FontFamily};
+use eframe::egui::{Context as EguiContext, FontData, FontFamily};
 
 #[derive(Clone)]
 pub struct CustomFontEntry {
@@ -52,19 +52,53 @@ impl FontManager {
         Ok(font_name)
     }
 
-    /// Apply all registered custom fonts to egui font definitions
+    /// Apply all registered custom fonts to egui font definitions.
+    ///
+    /// We read egui's current font definitions first so we don't wipe
+    /// the built-in fonts (Proportional / Monospace). Custom families
+    /// are added (or updated) on top.
     pub fn sync_with_egui(&self, ctx: &EguiContext) {
-        let mut defs = FontDefinitions::default();
+        // Start from egui's current definitions so built-in font data
+        // ("Ubuntu-Light", "NotoEmoji-Regular", …) and the default
+        // family→font-data mappings stay intact.
+        let mut defs = ctx.fonts(|fonts| fonts.definitions().clone());
+
+        // Clean out families that belong to custom fonts that have been removed.
+        defs.families.retain(|family, _| {
+            if let FontFamily::Name(arc_name) = family {
+                // Keep it only if it's still in loaded_fonts
+                self.loaded_fonts.contains_key(arc_name.as_ref())
+                    || arc_name.as_ref() == "Proportional"
+                    || arc_name.as_ref() == "Monospace"
+            } else {
+                true // keep Proportional and Monospace enum variants
+            }
+        });
+
+        let proportional_fallbacks = defs
+            .families
+            .get(&FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_else(|| vec!["Ubuntu-Light".to_string()]);
+
+        // Insert / update each custom font
         for (name, entry) in &self.loaded_fonts {
             defs.font_data.insert(
                 name.clone(),
                 Arc::new(FontData::from_owned(entry.bytes.clone())),
             );
+            let mut family_fonts = vec![name.clone()];
+            for fallback in &proportional_fallbacks {
+                if fallback != name {
+                    family_fonts.push(fallback.clone());
+                }
+            }
             defs.families.insert(
                 FontFamily::Name(name.as_str().into()),
-                vec![name.clone(), "Proportional".to_string()],
+                family_fonts,
             );
         }
+
         ctx.set_fonts(defs);
     }
 

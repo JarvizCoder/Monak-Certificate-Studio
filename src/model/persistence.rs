@@ -203,5 +203,87 @@ mod tests {
 
         let _ = fs::remove_dir_all(&temp_dir);
     }
+
+    #[test]
+    fn test_sd_save_and_certproj_backward_compat() {
+        let temp_dir = std::env::temp_dir().join("sanad_test_sd_compat");
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        // Create a dummy background PNG file
+        let src_bg_path = temp_dir.join("source_bg.png");
+        let dummy_bg_bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        fs::write(&src_bg_path, &dummy_bg_bytes).unwrap();
+
+        // 1. Save a new project using .sd
+        let sd_new_file = temp_dir.join("new_project.sd");
+        let mut project = CertificateProject::new("Sanad Award");
+        project.width_mm = 297.0;
+        project.height_mm = 210.0;
+        project.background_image_path = Some(src_bg_path.clone());
+        let mut elem = TextElement::new_default("Title", "Certificate of Merit", [40.0, 60.0]);
+        elem.font_family = "MockFont".to_string();
+        elem.font_size_pt = 28.0;
+        project.add_element(elem);
+
+        let mut font_manager = FontManager::new();
+        font_manager.loaded_fonts.insert(
+            "MockFont".to_string(),
+            CustomFontEntry {
+                name: "MockFont".to_string(),
+                path: PathBuf::from("MockFont.ttf"),
+                bytes: vec![10, 20, 30, 40],
+            },
+        );
+
+        save_project_bundle(&project, &sd_new_file, &font_manager).expect("Save .sd should succeed");
+        assert!(sd_new_file.exists());
+        assert!(temp_dir.join("new_project_assets").join("background.png").exists());
+
+        // 2. Create and open an existing .certproj project
+        let legacy_file = temp_dir.join("legacy_project.certproj");
+        save_project_bundle(&project, &legacy_file, &font_manager).expect("Save .certproj should succeed");
+        let mut loaded_legacy = load_project_bundle(&legacy_file).expect("Open .certproj should succeed");
+        assert_eq!(loaded_legacy.background_bytes.as_deref(), Some(dummy_bg_bytes.as_slice()));
+
+        // Resolve relative background path just as open_project does in app.rs
+        if let Some(rel_bg) = loaded_legacy.project.background_image_path.clone() {
+            if rel_bg.is_relative() {
+                loaded_legacy.project.background_image_path = Some(temp_dir.join(rel_bg));
+            }
+        }
+        let mut migrated_fonts = FontManager::new();
+        for (fname, (fpath, fbytes)) in loaded_legacy.fonts {
+            migrated_fonts.loaded_fonts.insert(
+                fname.clone(),
+                CustomFontEntry {
+                    name: fname,
+                    path: fpath,
+                    bytes: fbytes,
+                },
+            );
+        }
+
+        // 3. Save As .sd from the opened .certproj
+        let migrated_sd_file = temp_dir.join("migrated_project.sd");
+        save_project_bundle(&loaded_legacy.project, &migrated_sd_file, &migrated_fonts)
+            .expect("Save As .sd should succeed");
+
+        // 4. Close and reopen the .sd project and verify everything is preserved
+        let reopened = load_project_bundle(&migrated_sd_file).expect("Reopen .sd should succeed");
+        assert!(reopened.warnings.is_empty(), "Unexpected warnings: {:?}", reopened.warnings);
+        assert_eq!(reopened.project.name, "Sanad Award");
+        assert_eq!(reopened.project.width_mm, 297.0);
+        assert_eq!(reopened.project.height_mm, 210.0);
+        assert_eq!(reopened.background_bytes.as_deref(), Some(dummy_bg_bytes.as_slice()));
+        assert_eq!(reopened.project.elements.len(), 1);
+        assert_eq!(reopened.project.elements[0].name, "Title");
+        assert_eq!(reopened.project.elements[0].text, "Certificate of Merit");
+        assert_eq!(reopened.project.elements[0].font_family, "MockFont");
+        assert_eq!(reopened.project.elements[0].font_size_pt, 28.0);
+        assert_eq!(reopened.fonts.get("MockFont").unwrap().1, vec![10, 20, 30, 40]);
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
 }
 

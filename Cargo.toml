@@ -16,3 +16,4 @@ tracing = "0.1"
 tracing-subscriber = "0.3"
 fontdue = "0.9.5"
 csv = "1.4.0"
+printpdf = { version = "0.12.8", features = ["images", "png", "jpeg", "webp", "bmp"] }

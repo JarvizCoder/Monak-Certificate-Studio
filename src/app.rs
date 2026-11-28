@@ -10,6 +10,9 @@ use crate::editor::history::ProjectHistory;
 use crate::editor::interactions::{CanvasTransform, InteractionMode};
 use crate::editor::properties::PropertiesPanel;
 use crate::fonts::manager::FontManager;
+use crate::export::batch::{
+    spawn_batch_export_job, BatchExportOptions, BatchProgress, ExportJobHandle,
+};
 use crate::model::element::TextElement;
 use crate::model::persistence::{load_project_bundle, save_project_bundle};
 use crate::model::project::CertificateProject;
@@ -33,6 +36,17 @@ pub struct CertificateStudioApp {
     pub preview_record_idx: Option<usize>,
     pub show_csv_table_window: bool,
     pub validation_summary: Option<String>,
+    // Milestone 5: Batch Export
+    pub show_export_window: bool,
+    pub export_png_enabled: bool,
+    pub export_individual_pdf_enabled: bool,
+    pub export_combined_pdf_enabled: bool,
+    pub export_dpi: f32,
+    pub export_output_dir: Option<PathBuf>,
+    pub export_filename_field: Option<String>,
+    pub export_overwrite: bool,
+    pub last_batch_result: Option<BatchProgress>,
+    pub active_export_job: Option<ExportJobHandle>,
 }
 
 impl Default for CertificateStudioApp {
@@ -55,6 +69,16 @@ impl Default for CertificateStudioApp {
             preview_record_idx: None,
             show_csv_table_window: false,
             validation_summary: None,
+            show_export_window: false,
+            export_png_enabled: true,
+            export_individual_pdf_enabled: false,
+            export_combined_pdf_enabled: true,
+            export_dpi: 300.0,
+            export_output_dir: None,
+            export_filename_field: None,
+            export_overwrite: false,
+            last_batch_result: None,
+            active_export_job: None,
         }
     }
 }
@@ -94,11 +118,12 @@ impl CertificateStudioApp {
     }
 
     pub fn save_project_as(&mut self) {
-        let suggested_name = format!("{}.certproj", self.project.name.to_lowercase().replace(' ', "_"));
+        let suggested_name = format!("{}.sd", self.project.name.to_lowercase().replace(' ', "_"));
         let dialog = rfd::FileDialog::new()
-            .set_title("Save Certificate Project As")
+            .set_title("Save Sanad Project As")
             .set_file_name(&suggested_name)
-            .add_filter("Certificate Project (*.certproj)", &["certproj", "json"]);
+            .add_filter("Sanad Project (*.sd)", &["sd"])
+            .add_filter("Legacy Certificate Project (*.certproj, *.json)", &["certproj", "json"]);
 
         if let Some(path) = dialog.save_file() {
             match save_project_bundle(&self.project, &path, &self.font_manager) {
@@ -117,13 +142,22 @@ impl CertificateStudioApp {
 
     pub fn open_project(&mut self, ctx: &egui::Context) {
         let dialog = rfd::FileDialog::new()
-            .set_title("Open Certificate Project")
-            .add_filter("Certificate Project (*.certproj, *.json)", &["certproj", "json"]);
+            .set_title("Open Sanad Project")
+            .add_filter("Sanad Project (*.sd, *.certproj, *.json)", &["sd", "certproj", "json"]);
 
         if let Some(path) = dialog.pick_file() {
             match load_project_bundle(&path) {
                 Ok(loaded) => {
                     self.project = loaded.project;
+                    // Resolve relative background path against opened project's directory
+                    // so Save As and exports can locate the asset on disk.
+                    if let (Some(parent), Some(rel_bg)) =
+                        (path.parent(), self.project.background_image_path.clone())
+                    {
+                        if rel_bg.is_relative() {
+                            self.project.background_image_path = Some(parent.join(rel_bg));
+                        }
+                    }
                     self.current_project_path = Some(path.clone());
                     self.selected_element_id = None;
                     self.history.clear();
@@ -350,11 +384,125 @@ impl CertificateStudioApp {
         self.selected_element_id = Some(id);
         self.status_message = format!("Added text element {}", count);
     }
+
+    pub fn pick_export_folder(&mut self) {
+        if let Some(dir) = rfd::FileDialog::new()
+            .set_title("Select Export Output Folder")
+            .pick_folder()
+        {
+            self.export_output_dir = Some(dir);
+        }
+    }
+
+    pub fn run_export(&mut self, ctx: &egui::Context) {
+        if self.active_export_job.is_some() {
+            return;
+        }
+
+        if !self.export_png_enabled
+            && !self.export_individual_pdf_enabled
+            && !self.export_combined_pdf_enabled
+        {
+            self.status_message = "Select at least one export format (PNG or PDF).".to_string();
+            return;
+        }
+
+        if self.export_output_dir.is_none() {
+            self.pick_export_folder();
+        }
+        let Some(ref output_dir) = self.export_output_dir else {
+            self.status_message = "Export cancelled: no output folder selected.".to_string();
+            return;
+        };
+
+        let background_bytes = self
+            .project
+            .background_image_path
+            .as_ref()
+            .and_then(|p| std::fs::read(p).ok());
+
+        let font_data: HashMap<String, Vec<u8>> = self
+            .font_manager
+            .loaded_fonts
+            .iter()
+            .map(|(k, v)| (k.clone(), v.bytes.clone()))
+            .collect();
+
+        let opts = BatchExportOptions {
+            export_png: self.export_png_enabled,
+            export_individual_pdf: self.export_individual_pdf_enabled,
+            export_combined_pdf: self.export_combined_pdf_enabled,
+            dpi: self.export_dpi,
+            output_dir: output_dir.clone(),
+            filename_field: self.export_filename_field.clone(),
+            overwrite: self.export_overwrite,
+        };
+
+        self.last_batch_result = None;
+        let ctx_clone = ctx.clone();
+        let handle = spawn_batch_export_job(
+            self.project.clone(),
+            background_bytes,
+            font_data,
+            self.csv_dataset.clone(),
+            opts,
+            move || {
+                ctx_clone.request_repaint();
+            },
+        );
+        self.active_export_job = Some(handle);
+        self.status_message = "Exporting certificates in background...".to_string();
+    }
 }
 
 impl eframe::App for CertificateStudioApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+
+        // Poll active background export job
+        let mut export_progress_snapshot: Option<(usize, usize)> = None;
+        let mut finished_job = false;
+        if let Some(ref job) = self.active_export_job {
+            if let Ok(mut guard) = job.state.lock() {
+                if guard.is_finished {
+                    finished_job = true;
+                    match guard.result.take() {
+                        Some(Ok(progress)) => {
+                            let count = progress.generated_files.len();
+                            let fail_count = progress.failures.len();
+                            self.status_message = if progress.cancelled {
+                                format!(
+                                    "Export cancelled after {} / {} certificate(s) ({} file(s) saved).",
+                                    progress.completed, progress.total, count
+                                )
+                            } else if fail_count == 0 {
+                                format!("Exported {} file(s) successfully.", count)
+                            } else {
+                                format!(
+                                    "Exported {} file(s) with {} failure(s).",
+                                    count, fail_count
+                                )
+                            };
+                            self.last_batch_result = Some(progress);
+                        }
+                        Some(Err(err)) => {
+                            self.status_message = format!("Export failed: {}", err);
+                        }
+                        None => {}
+                    }
+                } else {
+                    export_progress_snapshot = Some((guard.completed, guard.total));
+                    self.status_message = format!(
+                        "Exporting: {} / {} certificates...",
+                        guard.completed, guard.total
+                    );
+                    ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                }
+            }
+        }
+        if finished_job {
+            self.active_export_job = None;
+        }
 
         // Keyboard shortcuts
         if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Z) && !i.modifiers.shift) {
@@ -388,7 +536,7 @@ impl eframe::App for CertificateStudioApp {
         // --- 1. Top Toolbar ---
         Panel::top("top_toolbar").show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.heading("Certificate Studio");
+                ui.heading("Sanad");
 
                 let title_text = format!(
                     " - {}{}",
@@ -413,6 +561,10 @@ impl eframe::App for CertificateStudioApp {
 
                 if ui.button("💾 Save As...").on_hover_text("Save project as a new bundle (Ctrl+Shift+S)").clicked() {
                     self.save_project_as();
+                }
+
+                if ui.button("📤 Export...").on_hover_text("Export certificates as PNG or PDF").clicked() {
+                    self.show_export_window = true;
                 }
 
                 ui.separator();
@@ -773,6 +925,184 @@ impl eframe::App for CertificateStudioApp {
                     }
                 });
             self.show_csv_table_window = is_open;
+        }
+
+        // --- 7. Batch Export Modal Window ---
+        if self.show_export_window {
+            let mut is_open = self.show_export_window;
+            let mut trigger_export = false;
+            let mut trigger_browse = false;
+
+            let record_count = self
+                .csv_dataset
+                .as_ref()
+                .map(|d| d.total_records())
+                .unwrap_or(0);
+            let csv_headers = self
+                .csv_dataset
+                .as_ref()
+                .map(|d| d.headers.clone())
+                .unwrap_or_default();
+
+            Window::new("Export Certificates")
+                .open(&mut is_open)
+                .default_size([420.0, 360.0])
+                .resizable(false)
+                .show(&ctx, |ui| {
+                    if record_count > 0 {
+                        ui.label(
+                            RichText::new(format!(
+                                "Bulk mode: {} CSV record(s) will be exported.",
+                                record_count
+                            ))
+                            .strong()
+                            .color(Color32::from_rgb(120, 200, 120)),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new("Template mode: no CSV loaded (exports 1 template certificate).")
+                                .italics()
+                                .color(Color32::from_gray(170)),
+                        );
+                    }
+
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.label(RichText::new("Output Formats").strong());
+                    ui.checkbox(&mut self.export_png_enabled, "PNG Images (Individual)");
+                    ui.checkbox(&mut self.export_individual_pdf_enabled, "PDF Documents (Individual)");
+                    ui.checkbox(&mut self.export_combined_pdf_enabled, "Combined Multi-Page PDF");
+
+                    if self.export_png_enabled {
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label("PNG DPI:");
+                            egui::ComboBox::from_id_salt("export_dpi_combo")
+                                .selected_text(format!("{:.0} DPI", self.export_dpi))
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut self.export_dpi, 96.0, "96 DPI (Screen)");
+                                    ui.selectable_value(&mut self.export_dpi, 150.0, "150 DPI (Draft Print)");
+                                    ui.selectable_value(&mut self.export_dpi, 300.0, "300 DPI (Standard Print)");
+                                    ui.selectable_value(&mut self.export_dpi, 600.0, "600 DPI (High Res)");
+                                });
+                        });
+                    }
+
+                    if !csv_headers.is_empty() {
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label("Filename Field:");
+                            let selected_label = self
+                                .export_filename_field
+                                .as_deref()
+                                .unwrap_or("Default (certificate_001)");
+                            egui::ComboBox::from_id_salt("export_filename_field_combo")
+                                .selected_text(selected_label)
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(
+                                        &mut self.export_filename_field,
+                                        None,
+                                        "Default (certificate_001)",
+                                    );
+                                    for h in &csv_headers {
+                                        ui.selectable_value(
+                                            &mut self.export_filename_field,
+                                            Some(h.clone()),
+                                            h,
+                                        );
+                                    }
+                                });
+                        });
+                    }
+
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.label(RichText::new("Destination Folder").strong());
+                    ui.horizontal(|ui| {
+                        let folder_text = self
+                            .export_output_dir
+                            .as_ref()
+                            .and_then(|p| p.to_str())
+                            .unwrap_or("Not selected (will prompt on export)");
+                        ui.label(RichText::new(folder_text).size(11.0).color(Color32::from_gray(180)));
+                        if ui.button("Browse...").clicked() {
+                            trigger_browse = true;
+                        }
+                    });
+
+                    ui.checkbox(&mut self.export_overwrite, "Overwrite existing files");
+
+                    ui.add_space(8.0);
+                    let is_exporting = export_progress_snapshot.is_some();
+                    let any_format = self.export_png_enabled
+                        || self.export_individual_pdf_enabled
+                        || self.export_combined_pdf_enabled;
+
+                    if let Some((completed, total)) = export_progress_snapshot {
+                        let fraction = if total > 0 {
+                            completed as f32 / total as f32
+                        } else {
+                            0.0
+                        };
+                        ui.add(
+                            egui::ProgressBar::new(fraction)
+                                .text(format!("{} / {} certificates", completed, total))
+                                .animate(true),
+                        );
+                        ui.add_space(4.0);
+                        if ui.button("⏹ Cancel Export").clicked() {
+                            if let Some(ref job) = self.active_export_job {
+                                job.cancel();
+                            }
+                        }
+                    } else {
+                        ui.add_enabled_ui(any_format && !is_exporting, |ui| {
+                            if ui.button("🚀 Generate Certificates").clicked() {
+                                trigger_export = true;
+                            }
+                        });
+                    }
+
+                    if let Some(ref res) = self.last_batch_result {
+                        ui.add_space(8.0);
+                        ui.separator();
+                        let summary_text = if res.cancelled {
+                            format!(
+                                "Cancelled ({} / {}): {} file(s) saved, {} failure(s).",
+                                res.completed,
+                                res.total,
+                                res.generated_files.len(),
+                                res.failures.len()
+                            )
+                        } else {
+                            format!(
+                                "Last run: {} file(s) generated, {} failure(s).",
+                                res.generated_files.len(),
+                                res.failures.len()
+                            )
+                        };
+                        ui.label(RichText::new(summary_text).strong());
+                        if !res.failures.is_empty() {
+                            egui::ScrollArea::vertical().max_height(80.0).show(ui, |ui| {
+                                for (row, err) in &res.failures {
+                                    ui.label(
+                                        RichText::new(format!("Row {}: {}", row, err))
+                                            .size(11.0)
+                                            .color(Color32::from_rgb(240, 110, 110)),
+                                    );
+                                }
+                            });
+                        }
+                    }
+                });
+
+            self.show_export_window = is_open;
+            if trigger_browse {
+                self.pick_export_folder();
+            }
+            if trigger_export {
+                self.run_export(&ctx);
+            }
         }
     }
 }
