@@ -7,6 +7,7 @@ mod export;
 mod fonts;
 mod model;
 mod render;
+mod theme;
 
 use app::CertificateStudioApp;
 
@@ -15,14 +16,15 @@ fn main() -> eframe::Result {
 
     let native_options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
-            .with_inner_size([1280.0, 820.0])
-            .with_min_inner_size([900.0, 600.0])
-            .with_title("Sanad"),
+            .with_inner_size([1366.0, 768.0])
+            .with_min_inner_size([1024.0, 640.0])
+            .with_decorations(false)
+            .with_title("Monak"),
         ..Default::default()
     };
 
     eframe::run_native(
-        "Sanad",
+        "Monak",
         native_options,
         Box::new(|cc| Ok(Box::new(CertificateStudioApp::new(cc)))),
     )

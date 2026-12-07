@@ -109,20 +109,24 @@ impl CanvasTransform {
         Rect::from_min_size(Pos2::new(min_x, min_y), Vec2::new(doc_screen_w, doc_screen_h))
     }
 
-    /// Adjust zoom to neatly fit document in viewport with some padding.
+    /// Adjust zoom to neatly fit document in viewport with padding while preserving aspect ratio.
     pub fn fit_to_viewport(&mut self, viewport: Rect, doc_w_mm: f32, doc_h_mm: f32) {
-        if doc_w_mm <= 0.0 || doc_h_mm <= 0.0 {
+        if doc_w_mm <= 0.0
+            || doc_h_mm <= 0.0
+            || viewport.width() <= 0.0
+            || viewport.height() <= 0.0
+        {
             return;
         }
-        let padding = 40.0;
-        let avail_w = (viewport.width() - padding * 2.0).max(100.0);
-        let avail_h = (viewport.height() - padding * 2.0).max(100.0);
+        let padding = 32.0;
+        let avail_w = (viewport.width() - padding * 2.0).max(40.0);
+        let avail_h = (viewport.height() - padding * 2.0).max(40.0);
 
         let scale_w = avail_w / doc_w_mm;
         let scale_h = avail_h / doc_h_mm;
         let target_scale = scale_w.min(scale_h);
 
-        self.zoom = (target_scale / self.base_px_per_mm).clamp(0.1, 5.0);
+        self.zoom = (target_scale / self.base_px_per_mm).clamp(0.05, 5.0);
         self.pan = Vec2::ZERO;
     }
 }

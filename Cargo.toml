@@ -17,3 +17,10 @@ tracing-subscriber = "0.3"
 fontdue = "0.9.5"
 csv = "1.4.0"
 printpdf = { version = "0.12.8", features = ["images", "png", "jpeg", "webp", "bmp"] }
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"
